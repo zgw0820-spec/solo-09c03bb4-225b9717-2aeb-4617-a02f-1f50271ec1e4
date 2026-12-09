@@ -26,12 +26,14 @@ opus-salvage/
 │   ├── storage.py    # 作业落盘、WAV 缓存、占盘峰值计量
 │   └── main.py       # FastAPI 路由
 ├── scripts/
-│   ├── make_samples.py   # 生成完好样件与“跨页包被坏页切断”样件
+│   ├── make_samples.py   # 生成完好样件、跨页切包样件与“第二音频页 CRC”样件
 │   └── verify_engine.py  # 引擎端到端核对脚本
 ├── samples/
 │   ├── good/interview_good.ogg
-│   └── corrupted/interview_cross_page_cut.ogg
-├── tests/            # 31 个 pytest（容器/引擎/HTTP）
+│   └── corrupted/
+│       ├── interview_cross_page_cut.ogg
+│       └── interview_second_audio_page_crc.ogg
+├── tests/            # 38 个 pytest（容器/引擎/HTTP/第二音频页 CRC/旧作业迁移）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -79,8 +81,8 @@ curl -X POST http://localhost:8000/upload \
   "report": {
     "discarded_packet_count": 1,
     "segments": [
-      {"index": 0, "start_sample": 0,    "end_sample": 1920,  "sample_count": 1920,  "packet_count": 2},
-      {"index": 1, "start_sample": 2568, "end_sample": 144168,"sample_count": 141600,"packet_count": 148}
+      {"index": 0, "start_sample": 0,    "end_sample": 1608,   "sample_count": 1608,   "packet_count": 2},
+      {"index": 1, "start_sample": 2568,  "end_sample": 144000, "sample_count": 141432, "packet_count": 148}
     ],
     "defects": [
       {"type": "bad_crc", "offset": 1426,
@@ -96,6 +98,11 @@ curl -X POST http://localhost:8000/upload \
   }
 }
 ```
+
+> 上面是跨页切包样件 `interview_cross_page_cut.ogg` 的结果。坐标换算见下文
+> [坐标与 pre-skip](#坐标与-pre-skip)：首段只保留区间内的可播放样本，
+> 因此原来混入首段 WAV 的 312 个编码预留样本已被扣除，末段终点严格收在
+> 原录音播放终点 144000。
 
 坐标约定写在清单的 `coordinate_origin` 字段：**样本 0 = 原录音首个可播放样本**
 （编码器 pre-skip 已扣除），所有位置都是 48 kHz PCM 采样下标。
@@ -145,6 +152,19 @@ curl http://localhost:8000/jobs        # 拒收不会产生任何 job，下一�
 
 其它端点：`GET /health`、`GET /jobs`。
 
+### 6) 升级后旧作业自动修正（无需重传）
+
+清单带 `manifest_version`（当前为 `2`）。升级前处理的录音仍保留在数据卷
+`jobs/<job_id>/source.ogg` 中，因此**不需要重新上传**：
+
+- `GET /jobs/<job_id>/manifest` 会用当前引擎重新分析 `source.ogg`；若清单是旧版本或
+  分段/缺陷模型与当前结果不一致，就**原地原子重写** `manifest.json`，`job_id`、文件名、
+  原有计时指标（如已记录的 `first_segment_fetch_ms`）与占盘峰值口径都保留。
+- `GET /jobs/<job_id>/segments/<i>/wav` 同样先做清单对账；WAV 缓存除文件大小外还校验
+  `segments/<i>.render.json` 中的渲染键（区间、解码窗口、重建 Ogg 的哈希）。旧版下载过的
+  错误 WAV（带预留样本/长度越界）会在**原下载地址**被重新渲染并替换，随后命中缓存。
+- 因此升级前后使用同一个作业号与同一个 URL，拿到的清单区间与 WAV 采样数/内容始终相互一致。
+
 ---
 
 ## 缺陷如何判定与处置
@@ -164,29 +184,60 @@ curl http://localhost:8000/jobs        # 拒收不会产生任何 job，下一�
 再把任何触碰坏页/缺口/EOF 的包标记为 `tainted`；只有 `complete` 且未染污的包才进入分段。
 这样坏页两侧那些自身完整、可独立定位的包都能保留，而被坏页切断的那个包不会被拼回去。
 
-分段采样位置用 Ogg 页 granule position（pre-skip 调整后）锚定；每段重建成一个
-pre-skip 为 0 的合规单流 Ogg 再交 ffmpeg，因此解码输出的第一个样本就是该段起点，
-长度与区间一致。
+### 坐标与 pre-skip
+
+Ogg Opus 页的 granule position 位于**原始解码器时间线**上：从第一个音频包的第一个解码样本
+开始计数，其中包含 OpusHead `pre_skip` 声明的编码器预留样本（本仓样件为 312，48 kHz 下
+6.5 ms）。清单采用另一套坐标：**样本 0 = 原录音首个可播放样本**，即
+`playable = raw_granule - pre_skip`（流首段再把起点钳到 0），所有位置都是 48 kHz PCM
+采样下标。
+
+分段区间直接由完好页的 granule 锚定（段首取该段首个包所在页 granule 按标称帧长反推，
+段尾取末页 granule），**不再用 ffmpeg 解码出的样本数反推区间终点**——解码器刷新尾部可能
+多出若干填充样本，旧实现因此让末段超出录音终点。渲染每段时把重建 Ogg（`pre_skip=0`）的
+解码 PCM 按锚定窗口切片：流首段跳过开头的 312 个编码预留样本，各段丢弃超出锚定终点的
+解码器尾部。于是每段 WAV 的采样数严格等于清单区间长度，且首段 WAV 与
+`ffmpeg -i 原件.ogg -c:a pcm_s16le` 直接解码结果的对应区间**逐样本一致**。坏页对应的
+granule 跨度原样保留为两段之间的缺口。
 
 ---
 
 ## 样件说明
 
-两个样件由 `scripts/make_samples.py` 用 numpy 合成 3 秒 48 kHz 单声道信号后编码生成：
+两个样件由 `scripts/make_samples.py` 用 numpy 合成 3 秒 48 kHz 单声道信号后编码生成，
+第三个样件由完好件翻转一个载荷字节得到：
 
-- `samples/good/interview_good.ogg`：完好件。引擎导出**恰好一段**，其 PCM 与
-  ffmpeg 直接解码原件逐样本一致。
+- `samples/good/interview_good.ogg`：完好件。引擎导出**恰好一段** `[0, 144000)`，
+  其 PCM 与 ffmpeg 直接解码原件逐样本一致。页面布局为 seq0=OpusHead、seq1=OpusTags、
+  seq2/3/4/5 为四个音频页，granule 依次为 47040 / 95040 / 121920 / 144312，
+  OpusHead pre-skip = 312，故播放终点为 144312 − 312 = 144000。
 - `samples/corrupted/interview_cross_page_cut.ogg`：把中间一页的**一个 Opus 包切成跨页**，
   再翻转其续页的一个载荷字节使 CRC 失败。结果**恰好 1 个跨页包被整包舍弃**，
   两侧完整包分别成为两段。坐标基于原录音 granule，因此两段之间保留被丢弃包造成的真实空档
-  （实测第一段 `[0, 1920)`、第二段 `[2568, 144168)`，中间缺 648 个样本；两段各自的 WAV
-  采样数分别为 1920 与 141600）。
+  （修正后实测第一段 `[0, 1608)`、第二段 `[2568, 144000)`，中间缺 960 个样本；
+  两段 WAV 采样数分别为 1608 与 141432，首段已扣除 312 个编码预留样本）。
+- `samples/corrupted/interview_second_audio_page_crc.ogg`：**第二个音频页（Ogg seq 3）
+  一个载荷字节被翻转、CRC 失败**；单逻辑流、单声道，所有音频包都不跨页，坏页之后的
+  seq4 与末页 seq5 均完好。坏页整页 50 个包染污舍弃，前后保留两段：
+
+  | 段 | 原始 granule 跨度 | 清单区间（48 kHz 原录音坐标） | WAV 采样数 | 包数 |
+  | --- | --- | --- | --- | --- |
+  | 0（seq2，坏页之前） | `[0, 47040)` | `[0, 46728)` | 46728 | 49 |
+  | 缺口（seq3，坏页） | `[47040, 95040)` | `[46728, 94728)` | — | 0（50 包舍弃） |
+  | 1（seq4+seq5，坏页之后） | `[95040, 144312)` | `[94728, 144000)` | 49272 | 52 |
+
+  缺口长度 48000 样本被原样保留；首段 WAV 与完好件直接解码的 `[0, 46728)` 逐样本相同，
+  末段恰好收在播放终点 144000，不再越界。
 
 重新生成：
 
 ```bash
 python scripts/make_samples.py
 ```
+
+> 运行生成脚本会重新编码完好件；若只想复现第三个 CRC 样件，对现有
+> `samples/good/interview_good.ogg` 的 seq 3 页载荷第三个字节异或 `0xFF` 即可
+> （与 `tests/conftest.py` 的 `flip_payload_byte(good, 3)` 完全等价）。
 
 ---
 
@@ -201,7 +252,7 @@ pip install -r requirements-dev.txt
 export SALVAGE_FFMPEG=/usr/bin/ffmpeg
 
 python scripts/make_samples.py
-pytest -q                      # 31 passed
+pytest -q                      # 38 passed
 python scripts/verify_engine.py
 ```
 
@@ -210,6 +261,11 @@ python scripts/verify_engine.py
 ## 设计边界（余项）
 
 - 仅接收**单逻辑流、单声道** Ogg Opus；多声道在 OpusHead 校验阶段拒收（422）。
-- 损坏录音中某段最后一个 Opus 帧若为非标称短帧、且其精确长度无法从相邻好页 granule
-  隔离时，区间长度以 ffmpeg 实际解码输出为准（WAV 仍保证采样数 == 区间长度）。
-- 占盘峰值是进程内对作业目录的高水位采样；服务重启后从当前文件重新建立基线。
+- 段区间以完好页 granule（结合 OpusHead pre-skip）锚定，WAV 按锚定窗口切片，
+  保证采样数 == 区间长度；仅当重建流的解码器输出短于锚定窗口等极端情况
+  （例如末页自身即唯一幸存段且末帧被编码器裁短）时，区间才回退为实际可解码长度。
+- 坏页之后的段由其保留包**独立重建解码**：Opus 解码器跨帧状态无法越过被整页舍弃的
+  坏页恢复，因此段内音频是这些完整包自身的解码结果，不与完好原件做逐样本拼接；
+  坏页对应的时间缺口在清单坐标中原样保留。
+- 占盘峰值是进程内对作业目录的高水位采样；服务重启后从当前文件重新建立基线，
+  旧作业迁移重渲染产生的新文件仍计入同一作业目录的计量。

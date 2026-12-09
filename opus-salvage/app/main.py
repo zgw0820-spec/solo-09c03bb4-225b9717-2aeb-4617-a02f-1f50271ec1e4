@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
@@ -10,8 +9,8 @@ from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import salvage as salvage_mod
-from .salvage import HeaderRejected
-from .storage import JobMetrics, JobStore, Timer
+from .salvage import HeaderRejected, segment_render_key
+from .storage import JobMetrics, JobStore, MANIFEST_VERSION, Timer
 
 MAX_UPLOAD_BYTES = int(os.environ.get("SALVAGE_MAX_BYTES", str(200 * 1024 * 1024)))
 
@@ -24,6 +23,50 @@ def _store() -> JobStore:
     # Built lazily so tests (and env changes) get a store rooted at the current
     # SALVAGE_DATA_DIR without reloading the module.
     return JobStore(_data_dir())
+
+
+def reconcile_manifest(store: JobStore, job_id: str, manifest: dict) -> dict:
+    """Bring a stored manifest up to the current engine semantics.
+
+    Jobs produced by an older release keep their original ``job_id`` and URLs:
+    the stored ``source.ogg`` is re-analysed and, when the manifest is legacy or
+    its segment/defect model differs from the current engine output, the
+    manifest is rewritten atomically in place.  Original timing/metric fields
+    (e.g. ``first_segment_fetch_ms`` from a pre-upgrade download) are preserved.
+    A job whose source is missing or whose header is now rejected is left
+    untouched rather than turning a readable job into an error.
+    """
+    try:
+        raw = store.source_path(job_id).read_bytes()
+        report, _segments, _head, _tags = salvage_mod.salvage(raw)
+    except FileNotFoundError:
+        return manifest
+    except HeaderRejected:
+        return manifest
+
+    stored_report = manifest.get("report") or {}
+    current = (
+        manifest.get("manifest_version") == MANIFEST_VERSION
+        and stored_report.get("segments") == report.segments
+        and stored_report.get("defects") == report.defects
+        and stored_report.get("retained_packet_count") == report.retained_packet_count
+        and stored_report.get("discarded_packet_count") == report.discarded_packet_count
+    )
+    if current:
+        return manifest
+
+    metrics = dict(manifest.get("metrics") or {})
+    meter = store.disk_meter(job_id)
+    current_bytes, peak_bytes = meter.snapshot()
+    metrics["extra_disk_current_bytes"] = current_bytes
+    metrics["extra_disk_peak_bytes"] = max(
+        int(peak_bytes), int(metrics.get("extra_disk_peak_bytes") or 0)
+    )
+    payload = store.manifest_payload(
+        job_id, manifest.get("source_filename") or "upload.ogg", report, metrics
+    )
+    store.write_manifest(job_id, payload)
+    return payload
 
 
 app = FastAPI(
@@ -110,7 +153,10 @@ def get_manifest(job_id: str) -> dict:
     store = _store()
     if not store.exists(job_id):
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
-    return store.load_manifest(job_id)
+    manifest = store.load_manifest(job_id)
+    # Upgrade manifests written by older releases in place, so the original
+    # manifest URL always returns the current, coordinate-correct analysis.
+    return reconcile_manifest(store, job_id, manifest)
 
 
 @app.get("/jobs/{job_id}/segments/{index}/wav", tags=["salvage"])
@@ -119,6 +165,7 @@ def get_segment_wav(job_id: str, index: int):
     if not store.exists(job_id):
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
     manifest = store.load_manifest(job_id)
+    manifest = reconcile_manifest(store, job_id, manifest)
     segments_meta = manifest["report"]["segments"]
     if index < 0 or index >= len(segments_meta):
         raise HTTPException(
@@ -127,15 +174,19 @@ def get_segment_wav(job_id: str, index: int):
         )
     meta = segments_meta[index]
 
-    # Re-run the salvage analysis from the stored original to obtain the PCM,
-    # then cache the rendered WAV.  Timing covers the full first fetch.
+    # Re-run the salvage analysis from the stored original to obtain the PCM
+    # window, then cache the rendered WAV (keyed so stale pre-upgrade caches are
+    # replaced).  Timing covers the full first fetch.
     with Timer() as fetch_timer:
         raw = store.source_path(job_id).read_bytes()
         _report, parsed_segments, _h, _t = salvage_mod.salvage(raw)
         if index >= len(parsed_segments):
             raise HTTPException(status_code=500, detail="segment disappeared on re-analysis")
         meter = store.disk_meter(job_id)
-        path = store.render_wav_if_needed(job_id, parsed_segments[index])
+        segment = parsed_segments[index]
+        path = store.render_wav_if_needed(
+            job_id, segment, render_key=segment_render_key(segment)
+        )
         current, peak = meter.snapshot()
 
     metrics = manifest.get("metrics", {})
@@ -144,10 +195,7 @@ def get_segment_wav(job_id: str, index: int):
     metrics["extra_disk_current_bytes"] = current
     metrics["extra_disk_peak_bytes"] = max(peak, metrics.get("extra_disk_peak_bytes", 0))
     manifest["metrics"] = metrics
-    tmp = store.manifest_path(job_id).with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, store.manifest_path(job_id))
+    store.write_manifest(job_id, manifest)
 
     return FileResponse(
         path,

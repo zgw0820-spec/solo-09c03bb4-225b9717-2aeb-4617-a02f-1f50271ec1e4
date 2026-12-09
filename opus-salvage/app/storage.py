@@ -27,6 +27,12 @@ from .salvage import Segment
 if TYPE_CHECKING:
     from .salvage import SalvageReport
 
+# Bump whenever the manifest segment model/rendering semantics change.  Jobs
+# written by an older release carry no/smaller version and are reconciled from
+# their stored ``source.ogg`` on first access, so pre-upgrade jobs keep their
+# original job id and download URLs while serving corrected manifests/WAVs.
+MANIFEST_VERSION = 2
+
 
 @dataclass
 class JobMetrics:
@@ -121,15 +127,17 @@ class JobStore:
     def disk_meter(self, job_id: str) -> DiskMeter:
         return DiskMeter(self.job_dir(job_id), "source.ogg")
 
-    def save_manifest(
+    def manifest_payload(
         self,
         job_id: str,
         filename: str,
         report: "SalvageReport",
-        metrics: JobMetrics,
-    ) -> None:
-        payload = {
+        metrics: dict,
+        manifest_version: int = MANIFEST_VERSION,
+    ) -> dict:
+        return {
             "job_id": job_id,
+            "manifest_version": manifest_version,
             "source_filename": filename,
             "sample_rate_hz": 48000,
             "coordinate_origin": (
@@ -147,12 +155,25 @@ class JobStore:
                 "discarded_packet_count": report.discarded_packet_count,
                 "segments": report.segments,
             },
-            "metrics": metrics.to_dict(),
+            "metrics": metrics,
         }
+
+    def write_manifest(self, job_id: str, payload: dict) -> None:
+        """Atomically write a manifest payload (used by upload and migration)."""
         tmp = self.manifest_path(job_id).with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, self.manifest_path(job_id))
+
+    def save_manifest(
+        self,
+        job_id: str,
+        filename: str,
+        report: "SalvageReport",
+        metrics: JobMetrics,
+    ) -> None:
+        payload = self.manifest_payload(job_id, filename, report, metrics.to_dict())
+        self.write_manifest(job_id, payload)
 
     def load_manifest(self, job_id: str) -> dict:
         with open(self.manifest_path(job_id), encoding="utf-8") as fh:
@@ -177,19 +198,43 @@ class JobStore:
                 )
         return out
 
-    def render_wav_if_needed(self, job_id: str, segment: Segment) -> Path:
-        """Render (once) and cache a segment as 16-bit PCM WAV via ffmpeg."""
+    def wav_meta_path(self, job_id: str, index: int) -> Path:
+        return self.job_dir(job_id) / "segments" / f"{index}.render.json"
+
+    def render_wav_if_needed(
+        self, job_id: str, segment: Segment, render_key: str | None = None
+    ) -> Path:
+        """Render (once) and cache a segment as 16-bit PCM WAV via ffmpeg.
+
+        The cache is validated against both the expected file size and a
+        ``render_key`` sidecar that captures the segment coordinates, the decode
+        window and a hash of the rebuilt Ogg.  A job migrated from an older
+        release therefore has its stale (wrong-length / wrong-content) WAV
+        replaced automatically at the same download URL.
+        """
         path = self.wav_path(job_id, segment.index)
+        meta_path = self.wav_meta_path(job_id, segment.index)
         lock = self._lock_for(job_id)
         with lock:
-            if path.exists() and path.stat().st_size == 44 + segment.sample_count * 2:
+            expected_size = 44 + segment.sample_count * 2
+            cache_fresh = path.exists() and path.stat().st_size == expected_size
+            if cache_fresh and render_key is not None and meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    cache_fresh = meta.get("render_key") == render_key
+                except (json.JSONDecodeError, OSError):
+                    cache_fresh = False
+            if cache_fresh:
                 return path
-            # ffmpeg decodes the rebuilt (or original, for intact streams) Ogg
-            # and does the s16 conversion itself, so PCM matches `ffmpeg -i`
-            # directly; only the canonical 44-byte WAV header is added here.
-            from .salvage import _wav_via_ffmpeg
 
-            wav = _wav_via_ffmpeg(segment.rebuilt_ogg, segment.sample_count)
+            # ffmpeg decodes the rebuilt (or original, for intact streams) Ogg
+            # and does the s16 conversion itself; the engine then applies the
+            # anchored sample window, so the PCM matches `ffmpeg -i` directly
+            # on the retained packets and only the canonical 44-byte WAV
+            # header is added here.
+            from .salvage import render_segment_wav
+
+            wav = render_segment_wav(segment)
             if len(wav) != 44 + segment.sample_count * 2:
                 raise RuntimeError(
                     f"rendered WAV has {len(wav)} bytes, expected "
@@ -199,6 +244,22 @@ class JobStore:
             with open(tmp, "wb") as fh:
                 fh.write(wav)
             os.replace(tmp, path)
+            if render_key is not None:
+                meta_tmp = meta_path.with_suffix(".json.tmp")
+                with open(meta_tmp, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "render_key": render_key,
+                            "segment_index": segment.index,
+                            "start_sample": segment.start_sample,
+                            "end_sample": segment.end_sample,
+                            "sample_count": segment.sample_count,
+                            "pcm_offset": segment.pcm_offset,
+                        },
+                        fh,
+                        indent=2,
+                    )
+                os.replace(meta_tmp, meta_path)
         return path
 
 

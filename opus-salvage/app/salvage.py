@@ -6,12 +6,19 @@ Pipeline
 2. Reassemble packets; anything touching a bad page, a gap, or EOF is tainted
    and discarded *whole* (so cross-gap packets never get spliced).
 3. Validate the Opus identification header.  Header damage rejects the upload.
-4. Anchor every retained audio packet in 48 kHz sample coordinates using the
-   original granule positions, zeroing the coordinate system at the first
-   playable sample (the original pre-skip is subtracted out).
+4. Anchor every retained packet in original-recording sample coordinates using the
+   original granule positions.  Granule positions live on the *raw decoder*
+   timeline (the Opus encoder lead-in is still counted); the coordinate system
+   of the manifest subtracts the OpusHead pre-skip so sample 0 is the first
+   playable sample.  A run's interval is taken from its granule anchors (never
+   from the decoder's trailing padding), and the rendered PCM is windowed to
+   exactly that interval -- the leading pre-skip/reserved samples of a
+   stream-start run are dropped and decoder tail beyond the anchored end is
+   trimmed.
 5. Group retained packets into contiguous runs (segments separated by drops).
 6. Decode each run by rebuilding a valid single-stream Ogg file with
-   pre-skip 0, and produce exact-length 16-bit PCM WAV.
+   pre-skip 0, window the decoder output to the anchored interval, and produce
+   exact-length 16-bit PCM WAV.
 """
 
 from __future__ import annotations
@@ -50,9 +57,13 @@ class HeaderRejected(Exception):
 class AudioPacketInfo:
     packet: Packet
     start_sample: int
-    end_sample: int  # exclusive
+    end_sample: int  # exclusive, in playable original coordinates (sample 0 = first playable)
     duration: int
     anchored: bool  # granule anchor used (otherwise nominal TOC duration)
+    # Coordinates on the original Ogg granule timeline, which includes the
+    # encoder pre-skip lead-in.  Playable coordinates are raw - pre_skip.
+    raw_start: int = 0
+    raw_end: int = 0  # exclusive
 
 
 @dataclass
@@ -65,6 +76,9 @@ class Segment:
     packet_indices: list[int]
     rebuilt_ogg: bytes = field(repr=False, default=b"")
     pcm: np.ndarray | None = field(repr=False, default=None)
+    # Number of leading samples to drop from the rebuilt stream's decoder
+    # output before taking ``sample_count`` samples (pre-skip windowing).
+    pcm_offset: int = 0
 
 
 @dataclass
@@ -112,16 +126,42 @@ def _decode_ogg(ogg_bytes: bytes) -> np.ndarray:
     return np.frombuffer(raw, dtype="<f4").copy()
 
 
-def _wav_via_ffmpeg(ogg_bytes: bytes, sample_count: int) -> bytes:
+def _wav_via_ffmpeg(ogg_bytes: bytes, sample_count: int, offset: int = 0) -> bytes:
     """Render a canonical mono 16-bit PCM WAV using ffmpeg's own conversion.
 
     ffmpeg produces the s16 PCM (so quantization matches a direct
-    ``ffmpeg -i original.ogg -c:a pcm_s16le`` run); we only wrap its raw samples
+    ``ffmpeg -i original.ogg -c:a pcm_s16le`` run); we slice the decoder output
+    to the anchored window (``offset`` + ``sample_count``) and wrap the samples
     in a fixed 44-byte WAV header, keeping the on-disk layout predictable and
     the data length exactly ``sample_count * 2``.
     """
     pcm16 = _run_ffmpeg(ogg_bytes, ["-f", "s16le", "-c:a", "pcm_s16le"])
-    return _wav_bytes(pcm16, sample_count)
+    samples = np.frombuffer(pcm16, dtype="<i2")
+    window = samples[offset : offset + sample_count]
+    if len(window) != sample_count:
+        raise RuntimeError(
+            f"decoded {len(samples)} s16 samples at offset {offset}, "
+            f"but segment needs {sample_count}"
+        )
+    return _wav_bytes(window.astype("<i2").tobytes(), sample_count)
+
+
+def render_segment_wav(segment: "Segment") -> bytes:
+    """Render one segment's cached WAV from its rebuilt Ogg and anchor window."""
+    return _wav_via_ffmpeg(
+        segment.rebuilt_ogg, segment.sample_count, offset=segment.pcm_offset
+    )
+
+
+def segment_render_key(segment: "Segment") -> str:
+    """Stable cache key identifying exactly how a segment WAV was rendered."""
+    import hashlib
+
+    digest = hashlib.sha256(segment.rebuilt_ogg).hexdigest()[:16]
+    return (
+        f"v2-{segment.index}-{segment.start_sample}-{segment.end_sample}-"
+        f"{segment.sample_count}-off{segment.pcm_offset}-{digest}"
+    )
 
 
 def float_to_pcm16(samples: np.ndarray) -> bytes:
@@ -290,53 +330,95 @@ def _anchor_packets(
 ) -> list[AudioPacketInfo]:
     """Locate retained packets in *original recording* sample coordinates.
 
-    Sample 0 is the first playable sample (the encoder pre-skip is removed).
-    Positions come from the good pages' granule positions, so packets dropped at
-    a defect leave a genuine gap between segments instead of being compressed
-    out.  The ``duration`` carried on each info is the packet's *nominal* TOC
-    frame length, used when rebuilding a decodable stream; true per-segment
-    output lengths are taken from the decoder afterwards.
+    Two coordinate systems are involved:
+
+    * **Raw granule timeline** -- the Ogg page granule positions count decoded
+      48 kHz samples from the first audio packet, including the encoder
+      lead-in that OpusHead's ``pre_skip`` tells players to discard.  A good
+      page's granule is the raw-timeline end of the last packet completed on
+      that page.
+    * **Playable coordinates** -- the manifest convention, sample 0 being the
+      first playable sample after the pre-skip (``playable = raw - pre_skip``,
+      clamped at 0 for the stream's first run).
+
+    Packets sharing a completing page are laid backwards from that page's
+    granule using their nominal TOC durations, so a dropped group at a defect
+    leaves a genuine gap between runs instead of being compressed out.  When a
+    page carries no trustworthy granule (e.g. the synthetic cross-page sample
+    uses ``-1``), the group falls back to a forward nominal cursor.
     """
     if not packets:
         return []
 
     nominal = [opus_mod.packet_nominal_samples(p.data) for p in packets]
 
-    # Group retained packets by the good page on which they complete; that
-    # page's granule is the original-timeline end of the whole group.
     infos: list[AudioPacketInfo] = []
     i = 0
-    fallback_cursor = 0
+    fallback_cursor = 0  # raw cursor used only by unanchored page groups
     while i < len(packets):
         j = i
         end_seq = packets[i].completes_on_page
         while j + 1 < len(packets) and packets[j + 1].completes_on_page == end_seq:
             j += 1
 
-        group_nominal = sum(nominal[i : j + 1])
         end_page = page_by_seq.get(end_seq)
         anchored = bool(end_page is not None and end_page.good and end_page.granule >= 0)
         if anchored:
-            group_end = end_page.granule - pre_skip
-        else:
-            group_end = fallback_cursor + group_nominal
-        group_start = max(0, group_end - group_nominal)
-
-        run = group_start
-        for k in range(i, j + 1):
-            infos.append(
-                AudioPacketInfo(
-                    packet=packets[k],
-                    start_sample=max(0, run),
-                    end_sample=max(0, run + nominal[k]),
-                    duration=nominal[k],
-                    anchored=anchored,
+            # Backward layout from the page granule: the last packet's raw end
+            # is exactly the page granule; earlier packets follow nominal
+            # durations.  Run boundaries only ever use a run's first packet
+            # start (its own page anchor) and its last packet's end (the final
+            # page granule), so a trimmed final frame inside the last page
+            # cannot shift a segment boundary.
+            bounds_rev: list[tuple[int, int]] = []
+            cursor = end_page.granule
+            for k in range(j, i - 1, -1):
+                p_end = cursor
+                p_start = cursor - nominal[k]
+                bounds_rev.append((p_start, p_end))
+                cursor = p_start
+            bounds = bounds_rev[::-1]
+            for k in range(i, j + 1):
+                raw_start, raw_end = bounds[k - i]
+                infos.append(
+                    AudioPacketInfo(
+                        packet=packets[k],
+                        start_sample=0,
+                        end_sample=0,
+                        duration=nominal[k],
+                        anchored=True,
+                        raw_start=raw_start,
+                        raw_end=raw_end,
+                    )
                 )
-            )
-            run += nominal[k]
-        fallback_cursor = group_end
+            fallback_cursor = end_page.granule
+        else:
+            cursor = fallback_cursor
+            for k in range(i, j + 1):
+                raw_start = cursor
+                raw_end = cursor + nominal[k]
+                infos.append(
+                    AudioPacketInfo(
+                        packet=packets[k],
+                        start_sample=0,
+                        end_sample=0,
+                        duration=nominal[k],
+                        anchored=False,
+                        raw_start=raw_start,
+                        raw_end=raw_end,
+                    )
+                )
+                cursor = raw_end
+            fallback_cursor = cursor
         i = j + 1
 
+    # Convert raw granule positions into the manifest's playable coordinate
+    # system (pre-skip removed).  The stream-start run may begin inside the
+    # reserved lead-in; its manifest start is clamped to 0 and the matching
+    # reserved samples are dropped from the rendered WAV via pcm_offset.
+    for info in infos:
+        info.start_sample = max(0, info.raw_start - pre_skip)
+        info.end_sample = max(info.start_sample, info.raw_end - pre_skip)
     return infos
 
 
@@ -362,29 +444,60 @@ def _group_segments(
 
     for seg_idx, run in enumerate(runs):
         start_sample = run[0].start_sample
+        anchored_end = run[-1].end_sample
 
         if original is not None and seg_idx == 0 and len(runs) == 1:
             # Intact whole recording: decode the original directly so the PCM
             # matches a plain `ffmpeg -i` on the uploaded file sample-for-sample.
+            # ffmpeg applies the OpusHead pre-skip and the final granule trim,
+            # so the decoder output already spans exactly [0, len(pcm)).
             rebuilt = original
             pcm = _decode_ogg(rebuilt)
-        else:
-            audio_pkts = [(i.packet.data, i.duration) for i in run]
-            # A salvage run is rebuilt as a fresh stream with pre-skip 0, so
-            # the decoder output starts exactly at the run's first sample.
-            # Audio packet bytes are kept verbatim; only container bookkeeping
-            # is regenerated.
-            rebuilt = build_ogg_stream(
-                head.raw, tags, audio_pkts, serial=(seg_idx + 1) & 0x7FFFFFFF, pre_skip=0
+            sample_count = len(pcm)
+            segments.append(
+                Segment(
+                    index=seg_idx,
+                    start_sample=0,
+                    end_sample=sample_count,
+                    sample_count=sample_count,
+                    packet_count=len(run),
+                    packet_indices=[i.packet.index for i in run],
+                    rebuilt_ogg=rebuilt,
+                    pcm=pcm,
+                    pcm_offset=0,
+                )
             )
-            pcm = _decode_ogg(rebuilt)
+            continue
 
-        # The decoder is the authority on the true number of output samples
-        # (Opus final frames can be shorter than the nominal TOC duration).  The
-        # manifest interval is taken from the actual PCM length, so every WAV
-        # has exactly as many samples as its declared interval.
-        sample_count = len(pcm)
+        audio_pkts = [(i.packet.data, i.duration) for i in run]
+        # A salvage run is rebuilt as a fresh stream with pre-skip 0, so the
+        # decoder output's first sample is the run's first packet at its raw
+        # granule coordinate ``raw_start``.  Audio packet bytes are kept
+        # verbatim; only container bookkeeping is regenerated.
+        rebuilt = build_ogg_stream(
+            head.raw, tags, audio_pkts, serial=(seg_idx + 1) & 0x7FFFFFFF, pre_skip=0
+        )
+        raw_pcm = _decode_ogg(rebuilt)
+
+        raw_start = run[0].raw_start
+        raw_end = run[-1].raw_end
+        # Samples to drop at the front of the rebuilt decode: the encoder
+        # pre-skip lead-in when this run begins at the stream's raw origin.
+        offset = max(0, head.pre_skip - raw_start)
+        # The anchored playable interval length equals the raw run span minus
+        # that front window.  Trim decoder tail (flush/padding beyond the
+        # original page granule) so the WAV never runs past the recording end.
+        wanted = anchored_end - start_sample
+        available = len(raw_pcm) - offset
+        if available <= 0:
+            raise RuntimeError(
+                f"segment {seg_idx}: rebuilt decode has {len(raw_pcm)} samples, "
+                f"cannot window offset {offset}"
+            )
+        sample_count = max(0, min(wanted, available))
+        pcm = raw_pcm[offset : offset + sample_count].copy()
         end_sample = start_sample + sample_count
+
         segments.append(
             Segment(
                 index=seg_idx,
@@ -395,6 +508,7 @@ def _group_segments(
                 packet_indices=[i.packet.index for i in run],
                 rebuilt_ogg=rebuilt,
                 pcm=pcm,
+                pcm_offset=offset,
             )
         )
     return segments
